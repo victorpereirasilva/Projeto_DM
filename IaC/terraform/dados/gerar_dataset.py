@@ -11,6 +11,17 @@ traz três vantagens:
   3. Os dados sensíveis são sintéticos por construção: nenhum dado pessoal
      real trafega pelo pipeline, mesmo em ambiente de desenvolvimento
 
+O gerador mantém um CADASTRO DE PACIENTES: um conjunto fixo de pessoas, cada
+uma com nome, CPF, contato, idade e município estáveis. Cada atendimento é
+sorteado para um paciente desse cadastro, e não inventado do zero.
+
+Isso não é detalhe de realismo. Sem cadastro, nome e CPF seriam sorteados a
+cada linha e nenhum paciente se repetiria — o que tornaria falsa a afirmação
+de que o mascaramento determinístico permite contar atendimentos por pessoa.
+Com cadastro, o histórico existe de verdade: consultas_anteriores e
+faltas_anteriores são contados da trajetória real de cada paciente, em ordem
+cronológica, em vez de sorteados.
+
 O domínio escolhido é saúde pública: prever quais pacientes faltam às
 consultas ambulatoriais agendadas. É um problema real do SUS, tem dados pessoais
 legítimos a proteger sob a LGPD e gera um alvo de classificação binária
@@ -102,8 +113,13 @@ def probabilidade_comparecimento(dias_espera, faltas_anteriores, distancia_km,
     ambulatoriais da rede pública (tipicamente entre 20% e 30%). Um dataset
     com metade das consultas em falta seria fácil de modelar e implausível
     para qualquer pessoa que conheça o domínio.
+
+    A base foi recalibrada de 0.99 para 0.90 quando o cadastro de pacientes
+    entrou. Antes, faltas_anteriores era sorteado de 0 a 8 e puxava a taxa
+    para baixo artificialmente; agora ele é contado do histórico real, começa
+    em zero e cresce devagar, então a mesma base produzia só 14% de faltas.
     """
-    p = 0.99
+    p = 0.90
 
     # Quanto maior a espera entre o agendamento e a consulta, maior o no-show
     p -= min(dias_espera, 120) * 0.0015
@@ -130,7 +146,41 @@ def probabilidade_comparecimento(dias_espera, faltas_anteriores, distancia_km,
     return max(0.05, min(0.98, p))
 
 
-def gerar(linhas, saida, semente=SEMENTE):
+def monta_cadastro(rng, quantidade):
+    """Cria o cadastro de pacientes.
+
+    Cada paciente tem identidade estável: nome, CPF, contato, idade e
+    município não mudam entre atendimentos. É isso que faz o CPF identificar
+    uma pessoa — e, por consequência, o que torna verdadeira a afirmação de
+    que o mascaramento determinístico preserva a contagem por paciente.
+    """
+
+    cadastro = []
+
+    for _ in range(quantidade):
+        prenome = rng.choice(PRENOMES)
+        sobrenome = rng.choice(SOBRENOMES)
+        municipio, uf = rng.choice(MUNICIPIOS)
+
+        cadastro.append({
+            "nome": f"{prenome} {sobrenome}",
+            "cpf": gera_cpf(rng),
+            # ~2% dos cadastros sem contato, para exercitar a limpeza do ETL
+            "email": (
+                f"{prenome.lower()}.{sobrenome.lower()}{rng.randint(1, 999)}@{rng.choice(DOMINIOS)}"
+                if rng.random() > 0.02 else ""
+            ),
+            "telefone": gera_telefone(rng) if rng.random() > 0.02 else "",
+            "idade": rng.randint(1, 95),
+            "municipio": municipio,
+            "uf": uf,
+            "distancia_km": round(rng.uniform(0.4, 75.0), 1),
+        })
+
+    return cadastro
+
+
+def gerar(linhas, saida, semente=SEMENTE, pacientes=None):
     """Gera o arquivo CSV com o volume solicitado."""
 
     rng = random.Random(semente)
@@ -140,87 +190,90 @@ def gerar(linhas, saida, semente=SEMENTE):
     data_inicial = data_final - timedelta(days=730)
     intervalo_dias = (data_final - data_inicial).days
 
+    # Um paciente a cada ~6 atendimentos. A razão importa: muito alta e
+    # ninguém repete, muito baixa e todo mundo vira paciente crônico.
+    total_pacientes = pacientes or max(500, linhas // 6)
+    cadastro = monta_cadastro(rng, total_pacientes)
+
+    # Sorteia a qual paciente pertence cada atendimento, e quando ele ocorreu
+    agenda = []
+    for i in range(1, linhas + 1):
+        agenda.append({
+            "id": i,
+            "paciente": rng.randrange(total_pacientes),
+            "data": data_inicial + timedelta(days=rng.randint(0, intervalo_dias)),
+            "especialidade": rng.choice(ESPECIALIDADES),
+            "unidade": rng.choice(UNIDADES),
+            "tipo": rng.choice(TIPOS_CONSULTA),
+            "canal": rng.choice(CANAIS),
+            "dias_espera": rng.randint(0, 180),
+            "valor": round(rng.uniform(35.0, 4800.0), 2),
+        })
+
+    # Ordena por paciente e data: o histórico só faz sentido em ordem
+    # cronológica, porque faltas_anteriores alimenta a chance de faltar de novo.
+    agenda.sort(key=lambda a: (a["paciente"], a["data"]))
+
+    historico = {}  # paciente -> [consultas, faltas]
+
+    for a in agenda:
+        consultas, faltas = historico.get(a["paciente"], (0, 0))
+        pac = cadastro[a["paciente"]]
+
+        prob = probabilidade_comparecimento(
+            a["dias_espera"], faltas, pac["distancia_km"], a["tipo"], pac["idade"]
+        )
+        a["compareceu"] = 1 if rng.random() < prob else 0
+        a["consultas_anteriores"] = consultas
+        a["faltas_anteriores"] = faltas
+
+        historico[a["paciente"]] = (
+            consultas + 1,
+            faltas + (0 if a["compareceu"] else 1),
+        )
+
+    # Volta à ordem de emissão, para o arquivo não sair agrupado por paciente
+    agenda.sort(key=lambda a: a["id"])
+
     colunas = [
-        "id_atendimento",
-        "data_atendimento",
-        "nome_paciente",
-        "cpf",
-        "email",
-        "telefone",
-        "municipio",
-        "uf",
-        "unidade_saude",
-        "especialidade",
-        "tipo_consulta",
-        "canal_agendamento",
-        "idade",
-        "dias_espera",
-        "distancia_km",
-        "consultas_anteriores",
-        "faltas_anteriores",
-        "valor_procedimento",
-        "compareceu",
+        "id_atendimento", "data_atendimento", "nome_paciente", "cpf", "email",
+        "telefone", "municipio", "uf", "unidade_saude", "especialidade",
+        "tipo_consulta", "canal_agendamento", "idade", "dias_espera",
+        "distancia_km", "consultas_anteriores", "faltas_anteriores",
+        "valor_procedimento", "compareceu",
     ]
 
     with open(saida, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(colunas)
 
-        for i in range(1, linhas + 1):
-
-            prenome = rng.choice(PRENOMES)
-            sobrenome = rng.choice(SOBRENOMES)
-            nome = f"{prenome} {sobrenome}"
-
-            municipio, uf = rng.choice(MUNICIPIOS)
-
-            idade = rng.randint(1, 95)
-            dias_espera = rng.randint(0, 180)
-            distancia_km = round(rng.uniform(0.4, 75.0), 1)
-            consultas_anteriores = rng.randint(0, 25)
-            faltas_anteriores = rng.randint(0, min(8, consultas_anteriores + 1))
-            tipo_consulta = rng.choice(TIPOS_CONSULTA)
-
-            p = probabilidade_comparecimento(
-                dias_espera, faltas_anteriores, distancia_km, tipo_consulta, idade
-            )
-            compareceu = 1 if rng.random() < p else 0
-
-            data_atendimento = data_inicial + timedelta(
-                days=rng.randint(0, intervalo_dias)
-            )
-
-            # ~2% de valores nulos propositais, para exercitar a limpeza do ETL
-            telefone = gera_telefone(rng) if rng.random() > 0.02 else ""
-            email = (
-                f"{prenome.lower()}.{sobrenome.lower()}{rng.randint(1, 999)}@{rng.choice(DOMINIOS)}"
-                if rng.random() > 0.02
-                else ""
-            )
-
+        for a in agenda:
+            pac = cadastro[a["paciente"]]
             writer.writerow([
-                f"ATD{i:09d}",
-                data_atendimento.isoformat(),
-                nome,
-                gera_cpf(rng),
-                email,
-                telefone,
-                municipio,
-                uf,
-                rng.choice(UNIDADES),
-                rng.choice(ESPECIALIDADES),
-                tipo_consulta,
-                rng.choice(CANAIS),
-                idade,
-                dias_espera,
-                distancia_km,
-                consultas_anteriores,
-                faltas_anteriores,
-                round(rng.uniform(35.0, 4800.0), 2),
-                compareceu,
+                f"ATD{a['id']:09d}",
+                a["data"].isoformat(),
+                pac["nome"],
+                pac["cpf"],
+                pac["email"],
+                pac["telefone"],
+                pac["municipio"],
+                pac["uf"],
+                a["unidade"],
+                a["especialidade"],
+                a["tipo"],
+                a["canal"],
+                pac["idade"],
+                a["dias_espera"],
+                pac["distancia_km"],
+                a["consultas_anteriores"],
+                a["faltas_anteriores"],
+                a["valor"],
+                a["compareceu"],
             ])
 
-    print(f"Dataset gerado: {saida} ({linhas} linhas)")
+    faltas_totais = sum(1 for a in agenda if not a["compareceu"])
+    print(f"Dataset gerado: {saida} ({linhas} linhas, {total_pacientes} pacientes)")
+    print(f"Taxa de faltas: {faltas_totais / linhas:.1%}")
 
 
 if __name__ == "__main__":
@@ -234,6 +287,8 @@ if __name__ == "__main__":
                         help="Caminho do arquivo CSV de saida (padrao: dataset.csv)")
     parser.add_argument("--semente", type=int, default=SEMENTE,
                         help="Semente do gerador aleatorio (padrao: 42)")
+    parser.add_argument("--pacientes", type=int, default=None,
+                        help="Tamanho do cadastro de pacientes (padrao: linhas/6)")
 
     args = parser.parse_args()
-    gerar(args.linhas, args.saida, args.semente)
+    gerar(args.linhas, args.saida, args.semente, args.pacientes)

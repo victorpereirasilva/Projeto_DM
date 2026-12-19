@@ -15,6 +15,13 @@ resource "aws_athena_workgroup" "projeto_dm" {
   name        = "${var.name_bucket}-workgroup"
   description = "Workgroup do Projeto DM: resultado criptografado e limite de varredura"
 
+  # Permite o destroy mesmo com histórico de execuções dentro.
+  # Sem isto, o DeleteWorkGroup recusa com "WorkGroup is not empty" assim que
+  # alguém roda a primeira consulta — e o terraform destroy trava no fim, com
+  # o resto do ambiente já removido. Mesmo raciocínio do force_destroy dos
+  # buckets: é um ambiente de case, onde derrubar faz parte do fluxo.
+  force_destroy = true
+
   configuration {
 
     # Impede que a consulta sobrescreva as configurações do workgroup.
@@ -60,7 +67,7 @@ resource "aws_athena_named_query" "taxa_faltas_por_unidade" {
            total_agendamentos,
            total_comparecimentos,
            taxa_faltas
-    FROM faltas
+    FROM analytics
     ORDER BY taxa_faltas DESC
     LIMIT 20;
   SQL
@@ -90,7 +97,7 @@ resource "aws_athena_named_query" "amostra_mascarada" {
 
   query = <<-SQL
     SELECT nome_paciente, cpf, telefone, valor_procedimento, ano, mes
-    FROM atendimentos
+    FROM processed
     LIMIT 10;
   SQL
 }

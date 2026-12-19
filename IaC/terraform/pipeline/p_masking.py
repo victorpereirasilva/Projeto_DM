@@ -31,8 +31,11 @@ def mascara_cnpj(cnpj):
         return None
     return re.sub(r'\d', '*', str(cnpj))
 
-# Pseudonimiza nome: substitui por um ID derivado de hash
-# Exemplo: João Silva → ID_a3f1b2c4
+# Pseudonimiza o paciente: substitui o nome por um ID derivado de hash.
+# A origem do hash é o CPF, não o nome — ver COLUNAS_SENSIVEIS em
+# p_processamento.py. Nome não identifica pessoa: homônimos existem, e
+# agrupá-los produziria contagens erradas por paciente.
+# Exemplo: 123.456.789-00 → ID_a3f1b2c4
 def pseudonimiza_nome(nome):
     if nome is None:
         return None
@@ -131,11 +134,25 @@ def aplica_mascaramento(spark, df: DataFrame, bucket, colunas_sensiveis: dict) -
     df_mascarado = df
 
     # Aplica a UDF correspondente em cada coluna sensível
-    for coluna, tipo in colunas_sensiveis.items():
+    for coluna, definicao in colunas_sensiveis.items():
 
-        # Verifica se a coluna existe no DataFrame
+        # A definição é só o tipo da máscara, ou um par (tipo, coluna de origem).
+        # A origem existe por um motivo concreto: o identificador pseudônimo do
+        # paciente precisa sair do CPF, que identifica a pessoa, e não do nome,
+        # que homônimos compartilham. Sem isso, dois pacientes diferentes com o
+        # mesmo nome colapsariam no mesmo ID.
+        if isinstance(definicao, tuple):
+            tipo, origem = definicao
+        else:
+            tipo, origem = definicao, coluna
+
+        # Verifica se as colunas existem no DataFrame
         if coluna not in df.columns:
             grava_log(f"Log - Coluna '{coluna}' não encontrada no DataFrame. Ignorando.", bucket)
+            continue
+
+        if origem not in df.columns:
+            grava_log(f"Log - Origem '{origem}' da coluna '{coluna}' não encontrada. Ignorando.", bucket)
             continue
 
         # Verifica se o tipo de máscara é suportado
@@ -143,9 +160,15 @@ def aplica_mascaramento(spark, df: DataFrame, bucket, colunas_sensiveis: dict) -
             grava_log(f"Log - Tipo de máscara '{tipo}' não suportado para coluna '{coluna}'. Ignorando.", bucket)
             continue
 
-        # Aplica a máscara
-        df_mascarado = df_mascarado.withColumn(coluna, mapa_udf[tipo](F.col(coluna)))
-        grava_log(f"Log - Coluna '{coluna}' mascarada com tipo '{tipo}'.", bucket)
+        # Aplica a máscara. A origem é lida do DataFrame ORIGINAL, não do
+        # parcialmente mascarado: se o CPF já tivesse sido tokenizado, o
+        # identificador sairia do valor mascarado e perderia unicidade.
+        df_mascarado = df_mascarado.withColumn(coluna, mapa_udf[tipo](df[origem]))
+
+        if origem == coluna:
+            grava_log(f"Log - Coluna '{coluna}' mascarada com tipo '{tipo}'.", bucket)
+        else:
+            grava_log(f"Log - Coluna '{coluna}' derivada de '{origem}' com tipo '{tipo}'.", bucket)
 
     grava_log("Log - Mascaramento concluído com sucesso.", bucket)
 
@@ -161,8 +184,8 @@ def aplica_mascaramento(spark, df: DataFrame, bucket, colunas_sensiveis: dict) -
 # from p_masking import aplica_mascaramento
 #
 # colunas_sensiveis = {
-#     "cpf"      : "cpf",
-#     "nome"     : "nome",
+#     "cpf"           : "cpf",
+#     "nome_paciente" : ("nome", "cpf"),   # ID derivado do CPF
 #     "email"    : "email",
 #     "telefone" : "telefone",
 #     "salario"  : "financeiro"

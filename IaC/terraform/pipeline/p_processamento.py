@@ -34,7 +34,11 @@ from p_masking import aplica_mascaramento
 # Colunas ausentes são ignoradas com registro em log, então o mesmo mapa
 # atende qualquer nova fonte ingerida na camada RAW.
 COLUNAS_SENSIVEIS = {
-    "nome_paciente": "nome",
+    # O identificador do paciente é derivado do CPF, não do nome. O nome não
+    # identifica uma pessoa — 651 combinações de prenome e sobrenome cobrem
+    # milhares de pacientes —, então o hash do nome agruparia homônimos e
+    # quebraria qualquer contagem por paciente. O CPF identifica.
+    "nome_paciente": ("nome", "cpf"),
     "cpf": "cpf",
     "cnpj": "cnpj",
     "email": "email",

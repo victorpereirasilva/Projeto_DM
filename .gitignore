@@ -47,3 +47,6 @@ venv/
 Thumbs.db
 .idea/
 .vscode/
+
+# Copia operacional do status.sh, criada pelo docker cp (o /iac do container e a pasta IaC)
+IaC/status.sh

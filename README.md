@@ -31,7 +31,11 @@ A decisão é deliberada e tem três motivos técnicos:
 - **O volume é parametrizável.** A mesma stack roda com 90 mil ou 90 milhões de registros (`--linhas`), o que permite demonstrar escalabilidade de verdade em vez de afirmá-la.
 - **O repositório permanece leve.** O CSV não é versionado (está no `.gitignore`); o que se versiona é a regra que o gera, com semente fixa e, portanto, reproduzível.
 
-O gerador não produz ruído aleatório: a probabilidade de comparecimento depende de dias de espera, histórico de faltas, distância até a unidade, tipo de consulta e faixa etária. Existe sinal real para o modelo aprender.
+O gerador mantém um **cadastro de pacientes**: um conjunto fixo de pessoas com nome, CPF, contato, idade e município estáveis, e cada atendimento é sorteado para alguém desse cadastro. Por padrão, um paciente a cada seis atendimentos.
+
+Isso não é detalhe de realismo. Sem cadastro, nome e CPF seriam sorteados a cada linha, nenhum paciente se repetiria, e o histórico seria ficção — `faltas_anteriores` um número solto, sem relação com o que aquela pessoa de fato fez. Com cadastro, o histórico é contado da trajetória real de cada paciente em ordem cronológica, e o alvo depende dele.
+
+A probabilidade de comparecimento depende de dias de espera, histórico de faltas, distância até a unidade, tipo de consulta e faixa etária. Existe sinal real para o modelo aprender.
 
 Os coeficientes foram calibrados para uma **taxa de faltas em torno de 23%**, dentro da faixa observada na literatura sobre consultas ambulatoriais da rede pública. Um dataset com metade das consultas em falta seria trivial de modelar e implausível para quem conhece o domínio.
 
@@ -274,14 +278,14 @@ O `p_masking.py` implementa seis técnicas via UDFs Spark:
 |---|---|---|
 | CPF | Tokenização parcial | `123.456.789-00` → `***.***.789-**` |
 | CNPJ | Supressão total | `12.345.678/0001-90` → `**.***.***/****-**` |
-| Nome | Pseudonimização (SHA-256) | `João Silva` → `ID_a3f1b2c4` |
+| Identidade do paciente | Pseudonimização (SHA-256 **do CPF**) | `123.456.789-00` → `ID_a3f1b2c4` |
 | E-mail | Hash SHA-256 completo | `joao@email.com` → `a3f1b2c4...` |
 | Telefone | Mascaramento parcial | `(11) 99999-9999` → `(11) ****-9999` |
 | Valor financeiro | Substituição por faixa | `1500.00` → `1001-2000` |
 
 As técnicas foram escolhidas para **preservar utilidade analítica**:
 
-- O hash do nome é determinístico, então o mesmo paciente continua rastreável entre execuções — é possível contar atendimentos por pessoa sem saber quem ela é.
+- O identificador do paciente é um hash determinístico **do CPF**, não do nome. A distinção importa: 651 combinações de prenome e sobrenome cobrem 15 mil pacientes, então o hash do nome agruparia homônimos e quebraria qualquer contagem por pessoa. Com o CPF como origem, o mesmo paciente recebe sempre o mesmo ID, e é possível contar seus atendimentos sem saber quem ele é.
 - O DDD do telefone sobrevive, permitindo análise geográfica.
 - O valor vira faixa e entra no modelo como atributo **categórico**, mantendo poder preditivo sem expor o valor exato.
 
@@ -364,7 +368,7 @@ Por isso a validação cruzada otimiza AUC, e não acurácia. O próximo passo n
 
 **Bibliotecas e scripts não são a mesma coisa.** Apontar um job do Glue para um módulo de funções não produz erro: o job executa, não faz nada e termina com sucesso. Job do Glue precisa de `getResolvedOptions`, `GlueContext` e `job.commit()` — daí a separação entre os módulos `p_*.py` (bibliotecas, compartilhadas entre EMR e Glue) e os `glue_job_*.py` (executáveis).
 
-**Mascaramento e utilidade analítica.** Mascarar de forma agressiva demais destrói o dado. Hash aleatório no nome impediria contar atendimentos por paciente; suprimir o telefone inteiro eliminaria a análise por região. Cada técnica foi escolhida pelo que precisa sobreviver ao mascaramento.
+**Mascaramento e utilidade analítica.** Mascarar de forma agressiva demais destrói o dado. Hash com salt aleatório impediria contar atendimentos por paciente; suprimir o telefone inteiro eliminaria a análise por região. Cada técnica foi escolhida pelo que precisa sobreviver ao mascaramento.
 
 **O que só o `validate` pega.** O Managed Scaling do EMR parece um bloco do
 `aws_emr_cluster` e não é: no provider AWS ele é um resource próprio,
@@ -385,6 +389,29 @@ o repositório não edita código Python.
 **A rede que o módulo assumia existir.** O cluster precisa de uma subnet, e os security groups precisam estar na mesma VPC dela. A primeira versão não declarava nem uma coisa nem outra, contando com a VPC default da conta — que contas com baseline corporativo frequentemente não têm. O módulo agora aceita `emr_subnet_id` e descobre a VPC pela própria subnet, com `data.aws_subnet`; vazio, cai na default por `data.aws_vpc`. Sem isso a falha aparece como erro de rede do EMR no meio do `apply`, depois de bucket, chave e roles já criados, e não aponta para a causa.
 
 **O erro que parece ser de credencial.** O AWS CLI v2 envia a saída para um pager que não existe numa imagem enxuta, e o comando falha na exibição depois de ter funcionado. Quem vê o erro logo após o `aws configure` conclui que a credencial está errada. O `Dockerfile` define `AWS_PAGER=""`.
+
+**O recurso que não se deixa destruir.** O `DeleteWorkGroup` do Athena recusa apagar um
+workgroup que tenha consultas salvas ou histórico de execuções dentro — e o histórico
+aparece assim que alguém roda a primeira consulta. O efeito é cruel no momento errado: o
+`terraform destroy` remove o ambiente inteiro e falha no último recurso, deixando o
+workgroup órfão e o state inconsistente. A correção é `force_destroy = true`, pelo mesmo
+raciocínio dos buckets: num ambiente de case, derrubar faz parte do fluxo.
+
+**O identificador que não identificava.** A primeira versão derivava o ID do paciente do
+nome, e a primeira consulta no Athena mostrou o mesmo `ID_7a8fb025` repetido em dezenas de
+CPFs diferentes. A máscara estava correta — o hash era determinístico —, mas a premissa
+não: nome não identifica pessoa. Pior, o gerador sorteava nome e CPF de forma independente
+a cada linha, então nenhum paciente se repetia e a afirmação de que o mascaramento preserva
+a contagem por paciente era simplesmente falsa.
+
+A correção foi nos dois lados. O gerador passou a manter um cadastro de pacientes com
+identidade estável, e `consultas_anteriores` e `faltas_anteriores` deixaram de ser
+sorteados para serem contados da trajetória real de cada um, em ordem cronológica. O
+mascaramento passou a derivar o identificador do CPF. Com 20 mil atendimentos e 3.319
+pacientes, o número de IDs distintos na camada PROCESSED é exatamente 3.319.
+
+Foi preciso recalibrar a probabilidade de comparecimento junto: com histórico real, que
+começa em zero, a mesma fórmula produzia 14% de faltas em vez dos 23% da literatura.
 
 **Estado compartilhado sem bloqueio.** O backend S3 sozinho não impede dois `apply` simultâneos de corromperem o estado. Até o Terraform 1.9 a solução exigia uma tabela DynamoDB; a partir do 1.10 o próprio backend S3 oferece bloqueio nativo com `use_lockfile = true`, que é o que este projeto usa.
 
@@ -580,7 +607,7 @@ aws athena start-query-execution \
   --query-string "SELECT modelo, acuracia, auc FROM metrics ORDER BY auc DESC"
 ```
 
-Os nomes das tabelas (`atendimentos`, `faltas`, `metrics`) são inferidos pelos crawlers a partir dos prefixos do S3. Se algum divergir, o Data Catalog mostra o nome real.
+Os nomes das tabelas são inferidos pelos crawlers a partir dos prefixos do S3, e não da subpasta: a camada PROCESSED vira `processed`, os indicadores viram `analytics`, e a RAW produz `batch` e `streaming`. Confirme no Data Catalog antes de escrever uma consulta — o nome vem do alvo do crawler, não do diretório onde o Parquet está.
 
 **12. Publique eventos em tempo real (opcional)**
 ```bash
